@@ -97,6 +97,18 @@ pub enum StatusAction {
     Watch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, poise::ChoiceParameter)]
+pub enum ReleaseAction {
+    #[name = "list"]
+    List,
+    #[name = "view"]
+    View,
+    #[name = "create"]
+    Create,
+    #[name = "delete"]
+    Delete,
+}
+
 impl DiscordChannel {
     /// create new discord channel
     pub fn new(config: DiscordConfig, bus: MessageBus) -> Result<Self> {
@@ -765,12 +777,78 @@ async fn status(
     Ok(())
 }
 
+fn build_release_request(
+    action: ReleaseAction,
+    tag: Option<&str>,
+    title: Option<&str>,
+    notes: Option<&str>,
+    limit: Option<u32>,
+) -> std::result::Result<(String, String), &'static str> {
+    match action {
+        ReleaseAction::List => {
+            let limit_val = limit.unwrap_or(10).min(50);
+            let req = format!(
+                "list github releases using: gh release list --limit {}. \
+                 Display each release's tag, title, status (latest/prerelease/draft), published date, and release URL.",
+                limit_val
+            );
+            Ok((req, "GitHub Releases".to_string()))
+        }
+        ReleaseAction::View => {
+            let tag = tag
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or("error: tag is required for view action")?;
+            let req = format!(
+                "view github release {} using: gh release view {}. \
+                 Show the tag, title, release notes, release URL, and all asset download links.",
+                tag, tag
+            );
+            Ok((req, format!("Release {}", tag)))
+        }
+        ReleaseAction::Create => {
+            let tag = tag
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or("error: tag is required for create action")?;
+            let mut req = format!(
+                "create a github release for tag {} using: gh release create {}",
+                tag, tag
+            );
+            if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+                req.push_str(&format!(" --title {:?}", t));
+            }
+            if let Some(n) = notes.map(str::trim).filter(|s| !s.is_empty()) {
+                req.push_str(&format!(" --notes {:?}", n));
+            }
+            req.push_str(". Return the created release URL and download links.");
+            Ok((req, format!("Create Release {}", tag)))
+        }
+        ReleaseAction::Delete => {
+            let tag = tag
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or("error: tag is required for delete action")?;
+            let req = format!(
+                "delete github release {} using: gh release delete {} --yes",
+                tag, tag
+            );
+            Ok((req, format!("Delete Release {}", tag)))
+        }
+    }
+}
+
 /// release management command
 #[poise::command(slash_command)]
 async fn release(
     ctx: poise::Context<'_, Data, DiscordError>,
-    #[description = "release version"] version: Option<String>,
-    #[description = "create or view"] action: Option<String>,
+    #[description = "action: list, view, create, or delete (default: list)"] action: Option<
+        ReleaseAction,
+    >,
+    #[description = "release tag (e.g. v1.0.0)"] tag: Option<String>,
+    #[description = "release title (for create)"] title: Option<String>,
+    #[description = "markdown release notes (for create)"] notes: Option<String>,
+    #[description = "max releases to list (default 10, max 50)"] limit: Option<u32>,
 ) -> std::result::Result<(), DiscordError> {
     // show typing indicator
     let _ = ctx.channel_id().start_typing(&ctx.serenity_context().http);
@@ -782,63 +860,86 @@ async fn release(
 
     let roles = DiscordChannel::get_user_roles(ctx.guild_id(), ctx.http(), ctx.author().id).await;
     let channel = DiscordChannel::from_context(&ctx);
+    let user_role = channel.resolve_user_role(&user_id, &roles);
 
-    let request = match action.as_deref() {
-        Some("create") => {
-            if !channel.is_admin(&roles) {
-                ctx.say("error: create release operation requires admin role")
-                    .await?;
-                return Ok(());
-            }
-            if let Some(v) = version {
-                format!("create a github release with version: {}", v)
-            } else {
-                ctx.say("version required for create action").await?;
-                return Ok(());
-            }
-        }
-        Some("delete") => {
-            // Delete requires Admin + interactive confirmation (closes #27)
-            if !channel.is_admin(&roles) {
-                ctx.say("error: delete release operation requires admin role")
-                    .await?;
-                return Ok(());
-            }
-            if let Some(v) = &version {
-                let prompt = format!(
-                    "Delete release **{}**? This is irreversible and cannot be undone.",
-                    v
-                );
-                match components::confirm(&ctx, &prompt).await {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    Err(e) => {
-                        ctx.say(format!("error: confirmation failed: {}", e))
-                            .await?;
-                        return Ok(());
-                    }
-                }
-                format!("delete github release: {}", v)
-            } else {
-                ctx.say("version required for delete action").await?;
+    let action = action.unwrap_or(ReleaseAction::List);
+    let (rbac_action, admin_only) = match action {
+        ReleaseAction::List => ("release.list", false),
+        ReleaseAction::View => ("release.view", false),
+        ReleaseAction::Create => ("release.create", true),
+        ReleaseAction::Delete => ("release.delete", true),
+    };
+
+    if admin_only && !channel.is_admin(&roles) {
+        ctx.say(format!(
+            "error: {:?} release operation requires admin role",
+            action
+        ))
+        .await?;
+        return Ok(());
+    }
+
+    if let Some(ref rbac) = channel.rbac_manager {
+        match rbac.check_permission(user_role, "skills.github", rbac_action) {
+            crate::rbac::manager::PermissionResult::Allowed => {}
+            crate::rbac::manager::PermissionResult::Denied(reason) => {
+                ctx.say(format!("error: {}", reason)).await?;
                 return Ok(());
             }
         }
-        _ => {
-            if let Some(v) = version {
-                format!("view github release: {}", v)
-            } else {
-                "list all github releases".to_string()
-            }
+    }
+
+    let (request, embed_title) = match build_release_request(
+        action,
+        tag.as_deref(),
+        title.as_deref(),
+        notes.as_deref(),
+        limit,
+    ) {
+        Ok(res) => res,
+        Err(msg) => {
+            ctx.say(msg).await?;
+            return Ok(());
         }
     };
 
-    ctx.say("processing release request...").await?;
+    if action == ReleaseAction::Delete {
+        let tag_label = tag.as_deref().unwrap_or_default().trim();
+        let prompt = format!(
+            "Delete release **{}**? This is irreversible and cannot be undone.",
+            tag_label
+        );
+        match components::confirm(&ctx, &prompt).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                ctx.say(format!("error: confirmation failed: {}", e))
+                    .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    let embed = serenity::CreateEmbed::default()
+        .title(embed_title)
+        .description(format!(
+            "Processing: {}",
+            request.chars().take(200).collect::<String>()
+        ))
+        .color(0x5865F2)
+        .timestamp(serenity::Timestamp::now());
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
 
     let inbound_msg = InboundMessage::new("discord", &sender_id, &chat_id, &request);
     if let Err(e) = ctx.data().bus.publish_inbound(inbound_msg).await {
         error!("failed to publish release command to bus: {}", e);
-        ctx.say(format!("error: failed to process release request: {}", e))
+        let error_embed = serenity::CreateEmbed::default()
+            .title("Error")
+            .description(format!("Failed to process release request: {}", e))
+            .color(0xED4245)
+            .timestamp(serenity::Timestamp::now());
+        ctx.send(poise::CreateReply::default().embed(error_embed))
             .await?;
     }
 
@@ -1988,7 +2089,7 @@ async fn help(
                 "**CI/CD Status View**\n`/status action:RunList [workflow] [limit]` - list recent workflow runs\n`/status action:RunView run_id:<id>` - view run details & failed logs\n`/status action:Checks pr_number:<id>` - view PR CI check status\n`/status action:Watch run_id:<id>` - real-time run monitoring\n\nExamples:\n`/status action:RunList` - list last 10 runs\n`/status action:RunList workflow:ci.yml limit:20`\n`/status action:RunView run_id:12345`\n`/status action:Checks pr_number:42`\n`/status action:Watch run_id:12345`"
             }
             "release" => {
-                "**Release Management**\n`/release [version] create` - create release (admin only)\n`/release [version]` - view release\n`/release` - list all releases"
+                "**Release Management**\n`/release list [limit]` - list releases\n`/release view <tag>` - view release details and download links\n`/release create <tag> [title] [notes]` - create release with markdown notes (admin only)\n`/release delete <tag>` - delete release with confirmation (admin only)"
             }
             "summarize" => {
                 "**Summarize**\n`/summarize <url|file> [length]` - summarize url or file\nlength: short|medium|long|xl|xxl"
@@ -2125,16 +2226,19 @@ impl Channel for DiscordChannel {
                     Vec::new()
                 };
 
-                let channel = DiscordChannel::with_rbac(self.config.clone(), self.bus.clone(), self.rbac_manager.clone()).unwrap_or(
-                    DiscordChannel {
-                        config: self.config.clone(),
-                        bus: self.bus.clone(),
-                        running: Arc::new(RwLock::new(true)),
-                        http: Arc::new(RwLock::new(None)),
-                        permissions: PermissionManager::from_discord_config(&self.config),
-                        rbac_manager: self.rbac_manager.clone(),
-                    },
-                );
+                let channel = DiscordChannel::with_rbac(
+                    self.config.clone(),
+                    self.bus.clone(),
+                    self.rbac_manager.clone(),
+                )
+                .unwrap_or(DiscordChannel {
+                    config: self.config.clone(),
+                    bus: self.bus.clone(),
+                    running: Arc::new(RwLock::new(true)),
+                    http: Arc::new(RwLock::new(None)),
+                    permissions: PermissionManager::from_discord_config(&self.config),
+                    rbac_manager: self.rbac_manager.clone(),
+                });
 
                 if !channel.is_allowed(&user_id, &roles) {
                     debug!("message from unauthorized user: {}", user_id);
@@ -2599,5 +2703,60 @@ impl Channel for DiscordChannel {
 
     fn is_enabled(&self) -> bool {
         self.config.enabled && !self.config.token.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_list_request_caps_limit_and_requests_urls() {
+        let (req, title) = build_release_request(ReleaseAction::List, None, None, None, Some(100))
+            .expect("list should succeed");
+        assert_eq!(title, "GitHub Releases");
+        assert!(req.contains("gh release list --limit 50"));
+        assert!(req.contains("release URL"));
+    }
+
+    #[test]
+    fn release_view_requires_tag_and_requests_download_links() {
+        assert!(build_release_request(ReleaseAction::View, Some("  "), None, None, None).is_err());
+
+        let (req, title) =
+            build_release_request(ReleaseAction::View, Some("v1.2.0"), None, None, None)
+                .expect("view should succeed");
+        assert_eq!(title, "Release v1.2.0");
+        assert!(req.contains("gh release view v1.2.0"));
+        assert!(req.contains("download links"));
+    }
+
+    #[test]
+    fn release_create_supports_title_and_markdown_notes() {
+        assert!(build_release_request(ReleaseAction::Create, None, None, None, None).is_err());
+
+        let (req, title) = build_release_request(
+            ReleaseAction::Create,
+            Some("v1.3.0"),
+            Some("Release 1.3.0"),
+            Some("## Highlights\n- Added `/release`"),
+            None,
+        )
+        .expect("create should succeed");
+        assert_eq!(title, "Create Release v1.3.0");
+        assert!(req.contains("gh release create v1.3.0"));
+        assert!(req.contains("--title \"Release 1.3.0\""));
+        assert!(req.contains("--notes \"## Highlights\\n- Added `/release`\""));
+    }
+
+    #[test]
+    fn release_delete_requires_tag_and_uses_yes_flag() {
+        assert!(build_release_request(ReleaseAction::Delete, None, None, None, None).is_err());
+
+        let (req, title) =
+            build_release_request(ReleaseAction::Delete, Some("v1.0.0"), None, None, None)
+                .expect("delete should succeed");
+        assert_eq!(title, "Delete Release v1.0.0");
+        assert!(req.contains("gh release delete v1.0.0 --yes"));
     }
 }
